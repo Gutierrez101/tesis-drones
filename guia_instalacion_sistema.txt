@@ -1,0 +1,90 @@
+GUÍA COMPLETA DE INSTALACIÓN Y LEVANTAMIENTO DEL SISTEMA
+==========================================================
+
+A continuación se detallan los pasos exactos para configurar y levantar el sistema de detección y re-identificación en una computadora con Windows, utilizando Python 3.10.0, Visual Studio Code (VS Code) y un servidor Nginx mediante Docker.
+
+----------------------------------------------------------
+FASE 1: INSTALACIÓN DE HERRAMIENTAS PREVIAS
+----------------------------------------------------------
+1. Python 3.10.0: Descarga e instala la versión exacta 3.10.0 de Python desde su página oficial. 
+   - IMPORTANTE: Durante la instalación, asegúrate de marcar la casilla "Add Python 3.10 to PATH".
+2. Visual Studio Code (IDE): Descarga e instala VS Code.
+3. Visual Studio Community (Dependencias C++): 
+   - Instala Visual Studio Community.
+   - En el instalador, selecciona la carga de trabajo "Desarrollo de escritorio con C++".
+   - En el panel de detalles a la derecha, asegúrate de marcar "MSVC v14.x" y "Windows 10/11 SDK". Esto es necesario para compilar librerías de Python.
+4. Docker Desktop: Descarga e instala Docker Desktop para Windows. Asegúrate de tener habilitado el backend de WSL 2 (Windows Subsystem for Linux) durante la instalación o en la configuración de Docker.
+5. Git: Descarga e instala Git para Windows (necesario para clonar repositorios).
+
+----------------------------------------------------------
+FASE 2: PREPARACIÓN DEL PROYECTO EN VS CODE
+----------------------------------------------------------
+1. Abre Visual Studio Code.
+2. Ve a Archivo > Abrir Carpeta... (File > Open Folder...) y selecciona la carpeta raíz del proyecto (donde se encuentra el archivo docker-compose.yml y la carpeta app/).
+3. Abre una nueva terminal integrada en VS Code seleccionando Terminal > Nueva Terminal en el menú superior (o usando el atajo de teclado).
+
+----------------------------------------------------------
+FASE 3: CONFIGURACIÓN DEL ENTORNO VIRTUAL Y DEPENDENCIAS PYTHON
+----------------------------------------------------------
+Ejecuta los siguientes comandos en la terminal de VS Code:
+
+1. Crear el entorno virtual:
+   py -3.10 -m venv venv
+
+2. Activar el entorno virtual:
+   .\venv\Scripts\activate
+   (Nota: Si Windows restringe la ejecución de scripts, abre PowerShell como Administrador y ejecuta "Set-ExecutionPolicy RemoteSigned" antes de este paso).
+
+3. Instalar las dependencias fijadas del proyecto (incluye PyTorch CUDA, timm y FaceNet):
+   python -m pip install -r requirements.txt --extra-index-url https://download.pytorch.org/whl/cu118
+
+5. Descargar el repositorio de re-identificación (torchreid):
+   git clone https://github.com/KaiyangZhou/deep-person-reid.git
+
+6. Desde la raíz del proyecto, instalar el paquete local TorchReID:
+   python -m pip install --no-deps .\deep-person-reid
+
+7. Checkpoint OSNet para Re-ID comparativo:
+   Guarda el checkpoint entrenado para Re-ID de Market1501 como
+   app\data\osnet_x1_0_market1501.pth. El sistema no debe sustituirlo
+   silenciosamente por los pesos de clasificación ImageNet.
+   Referencia del modelo: https://drive.google.com/file/d/1vduhq5DpN2q1g4fYEZfPI17MJeh9qyrA/view
+   SHA-256: 2809D3227F7D078F6045F7FEB874A34D0684F0E0057B264B99ADCCF7D4519154
+8. Generar y validar la galería facial:
+   python app\generar_base_facial.py
+   El script calibra contra imágenes holdout y máximos impostores de las demás
+   personas enroladas. Si no encuentra separación segura, deja la identificación
+   deshabilitada; no bajes el umbral manualmente. La validación no sustituye una
+   sesión en vivo etiquetada ni mide FAR frente a personas externas a la galería.
+
+9. Regenerar las cinco galerías corporales para las comparaciones:
+   Desde la raíz del proyecto y con el entorno virtual activado, ejecuta:
+   python app\generar_todas_las_bases.py
+   Verifica que el resumen muestre estado OK para los cinco modelos. OSNet y
+   los otros cuatro extractores corporales solo se muestran como comparaciones;
+   FaceNet decide la identidad cuando el rostro es visible. No reutilices
+   base_personas.pkl creado con otros pesos.
+
+----------------------------------------------------------
+FASE 4: LEVANTAMIENTO DEL SERVIDOR NGINX CON DOCKER
+----------------------------------------------------------
+El repositorio cuenta con una configuración para un servidor RTMP/Nginx que se maneja a través de contenedores.
+
+1. Abre la aplicación "Docker Desktop" en Windows y espera a que el motor de Docker indique que está en ejecución ("Engine running").
+2. En la terminal de VS Code (asegurándote de estar en la raíz del proyecto donde está el archivo docker-compose.yml), ejecuta el siguiente comando:
+   docker-compose up -d
+   (Esto construirá la imagen del servidor nginx utilizando el Dockerfile ubicado en rtmp-server/ y lo ejecutará en segundo plano).
+
+3. Para verificar que el contenedor del servidor Nginx está funcionando correctamente, puedes ejecutar:
+   docker ps
+   (Deberías ver el contenedor del servidor RTMP corriendo y exponiendo los puertos configurados).
+
+----------------------------------------------------------
+FASE 5: EJECUCIÓN DEL SISTEMA
+----------------------------------------------------------
+Una vez que el entorno de Python está configurado y el servidor Nginx en Docker está corriendo:
+
+1. Mantén activo el entorno virtual en la terminal (debe decir (venv) al inicio de la línea).
+2. Ejecuta el archivo principal de la aplicación, por ejemplo:
+   python app/deteccion_reid_dron_contador.py
+   (O el script que desees probar de la carpeta app/).
