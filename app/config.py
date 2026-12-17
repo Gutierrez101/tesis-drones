@@ -7,8 +7,7 @@ DATA_DIR = os.path.join(BASE_DIR, 'data')
 # Rutas específicas
 PERSONAS_BASE = os.path.join(DATA_DIR, 'personas_base')
 BASE_EMBEDDINGS = os.path.join(DATA_DIR, 'base_personas.pkl')
-MODEL_PATH = os.path.join(DATA_DIR, 'osnet_x1_0_imagenet.pth')
-
+MODEL_PATH = os.path.join(DATA_DIR, 'osnet_x1_0_market1501.pth')
 # Ruta para visualizaciones
 VISUALIZATIONS_DIR = os.path.join(DATA_DIR, 'visualizaciones')
 
