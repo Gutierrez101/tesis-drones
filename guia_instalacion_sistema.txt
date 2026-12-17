@@ -42,7 +42,7 @@ Ejecuta los siguientes comandos en la terminal de VS Code:
    git clone https://github.com/KaiyangZhou/deep-person-reid.git
 
 6. Desde la raíz del proyecto, instalar el paquete local TorchReID:
-   python -m pip install --no-deps .\deep-person-reid
+   python -m pip install requirements.txt
 
 7. Checkpoint OSNet para Re-ID comparativo:
    Guarda el checkpoint entrenado para Re-ID de Market1501 como
@@ -50,20 +50,10 @@ Ejecuta los siguientes comandos en la terminal de VS Code:
    silenciosamente por los pesos de clasificación ImageNet.
    Referencia del modelo: https://drive.google.com/file/d/1vduhq5DpN2q1g4fYEZfPI17MJeh9qyrA/view
    SHA-256: 2809D3227F7D078F6045F7FEB874A34D0684F0E0057B264B99ADCCF7D4519154
-8. Generar y validar la galería facial:
-   python app\generar_base_facial.py
-   El script calibra contra imágenes holdout y máximos impostores de las demás
-   personas enroladas. Si no encuentra separación segura, deja la identificación
-   deshabilitada; no bajes el umbral manualmente. La validación no sustituye una
-   sesión en vivo etiquetada ni mide FAR frente a personas externas a la galería.
 
-9. Regenerar las cinco galerías corporales para las comparaciones:
+8. Regenerar las cinco galerías corporales para las comparaciones:
    Desde la raíz del proyecto y con el entorno virtual activado, ejecuta:
-   python app\generar_todas_las_bases.py
-   Verifica que el resumen muestre estado OK para los cinco modelos. OSNet y
-   los otros cuatro extractores corporales solo se muestran como comparaciones;
-   FaceNet decide la identidad cuando el rostro es visible. No reutilices
-   base_personas.pkl creado con otros pesos.
+   python app\generar_base_personas_mejorado.py
 
 ----------------------------------------------------------
 FASE 4: LEVANTAMIENTO DEL SERVIDOR NGINX CON DOCKER
