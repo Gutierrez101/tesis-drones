@@ -9,14 +9,17 @@ Mejoras implementadas:
 - Normalización L2
 - Visualización de distribución
 - Reporte detallado de calidad
+- Generación de bases para OSNet y cuatro arquitecturas ligeras
 """
 
 import os
 import cv2
 import torch
 import pickle
+import timm
 import numpy as np
 from torchreid.utils import FeatureExtractor
+from timm.data import resolve_model_data_config
 from scipy.spatial.distance import cdist, mahalanobis
 from scipy import stats
 from sklearn.metrics import confusion_matrix, classification_report
@@ -24,6 +27,14 @@ from sklearn.metrics.pairwise import cosine_similarity
 import matplotlib.pyplot as plt
 import seaborn as sns
 from config import PERSONAS_BASE, BASE_EMBEDDINGS, MODEL_PATH, DATA_DIR
+
+BASES_DIR = os.path.join(DATA_DIR, "bases")
+LIGHTWEIGHT_MODELS = (
+    "repvit_m1_0",
+    "efficientformerv2_s0",
+    "fastvit_t8",
+    "swiftformer_xs",
+)
 
 # ============================================================================
 # CONFIGURACIÓN
@@ -196,7 +207,71 @@ def calculate_embedding_consistency(embeddings):
 # GENERACIÓN DE EMBEDDINGS
 # ============================================================================
 
-def generate_embeddings_for_person(person_dir, person_name, extractor):
+class TimmFeatureExtractor:
+    """Adaptador para extraer embeddings ImageNet con modelos timm."""
+
+    def __init__(self, model_name, device):
+        self.device = device
+        self.model = timm.create_model(
+            model_name,
+            pretrained=True,
+            num_classes=0,
+            global_pool="avg",
+        ).to(device).eval()
+
+        data_config = resolve_model_data_config(self.model)
+        _, self.input_height, self.input_width = data_config["input_size"]
+        mean = data_config["mean"]
+        std = data_config["std"]
+        self.mean = torch.tensor(mean, device=device).view(1, 3, 1, 1)
+        self.std = torch.tensor(std, device=device).view(1, 3, 1, 1)
+        self.padding_color = tuple(
+            int(round(value * 255))
+            for value in (mean[2], mean[1], mean[0])
+        )
+
+    def prepare_image(self, image):
+        """Ajusta la imagen al tamaño del modelo sin deformar su aspecto."""
+        height, width = image.shape[:2]
+        scale = min(self.input_width / width, self.input_height / height)
+        resized_width = max(1, int(round(width * scale)))
+        resized_height = max(1, int(round(height * scale)))
+        interpolation = cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR
+        resized = cv2.resize(
+            image, (resized_width, resized_height), interpolation=interpolation
+        )
+
+        canvas = np.empty(
+            (self.input_height, self.input_width, 3), dtype=np.uint8
+        )
+        canvas[:] = self.padding_color
+        left = (self.input_width - resized_width) // 2
+        top = (self.input_height - resized_height) // 2
+        canvas[top:top + resized_height, left:left + resized_width] = resized
+        return canvas
+
+    def __call__(self, image):
+        image_rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+        tensor = torch.from_numpy(np.ascontiguousarray(image_rgb))
+        tensor = tensor.permute(2, 0, 1).unsqueeze(0).to(
+            self.device, dtype=torch.float32
+        ) / 255.0
+        tensor = (tensor - self.mean) / self.std
+
+        with torch.inference_mode():
+            features = self.model(tensor)
+
+        if not isinstance(features, torch.Tensor) or features.ndim != 2:
+            raise RuntimeError(
+                f"{type(self.model).__name__} produjo embeddings con forma "
+                f"inesperada: {getattr(features, 'shape', type(features))}"
+            )
+        return features
+
+
+def generate_embeddings_for_person(
+    person_dir, person_name, extractor, image_preprocessor=None
+):
     """
     Genera embeddings para una persona con todas las mejoras
 
@@ -232,8 +307,12 @@ def generate_embeddings_for_person(person_dir, person_name, extractor):
         # Calcular calidad
         quality = calculate_image_quality(image)
 
-        # Redimensionar
-        image_resized = cv2.resize(image, (128, 256))
+        # OSNet conserva su tamaño de entrada original; timm usa su propio
+        # tamaño de entrada y padding para mantener la proporción.
+        if image_preprocessor is None:
+            image_resized = cv2.resize(image, (128, 256))
+        else:
+            image_resized = image_preprocessor(image)
 
         # Data augmentation
         augmented_images = augment_image(image_resized)
@@ -317,6 +396,57 @@ def generate_embeddings_for_person(person_dir, person_name, extractor):
         "consistency": consistency,
         "outliers_removed": len(image_files) - len(valid_indices) if FILTER_OUTLIERS else 0
     }
+
+
+def generate_lightweight_bases(person_folders, device):
+    """Genera y guarda una base independiente para cada modelo timm."""
+    os.makedirs(BASES_DIR, exist_ok=True)
+
+    for model_name in LIGHTWEIGHT_MODELS:
+        print(f"\n📦 Cargando modelo {model_name} (pesos ImageNet)...")
+        extractor = TimmFeatureExtractor(model_name, device)
+        base_embeddings = []
+
+        for persona_folder in person_folders:
+            persona_dir = os.path.join(PERSONAS_BASE, persona_folder)
+            partes = persona_folder.split("_")
+            if len(partes) >= 3:
+                cedula = partes[-1]
+                nombre = " ".join(partes[:-1]).replace("_", " ").title()
+            else:
+                nombre = persona_folder.replace("_", " ").title()
+                cedula = "0000000000"
+
+            result = generate_embeddings_for_person(
+                persona_dir,
+                nombre,
+                extractor,
+                image_preprocessor=extractor.prepare_image,
+            )
+            if result is not None:
+                base_embeddings.append({
+                    "nombre": nombre,
+                    "cedula": cedula,
+                    "embedding": result["embedding"],
+                })
+
+        if not base_embeddings:
+            raise RuntimeError(
+                f"No se generaron embeddings para el modelo {model_name}"
+            )
+
+        base_path = os.path.join(BASES_DIR, f"base_{model_name}.pkl")
+        with open(base_path, "wb") as base_file:
+            pickle.dump(base_embeddings, base_file)
+        print(
+            f"✅ Base {model_name} guardada: {base_path} "
+            f"({len(base_embeddings)} personas)"
+        )
+
+        del extractor
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
 
 # ============================================================================
 # EVALUACIÓN - MATRIZ DE CONFUSIÓN
@@ -573,6 +703,8 @@ def main():
     print("\n📦 Cargando modelo OSNet...")
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
     print(f"   Usando: {device.upper()}")
+    if not os.path.isfile(MODEL_PATH):
+        raise FileNotFoundError(f"No se encontraron los pesos de OSNet: {MODEL_PATH}")
 
     extractor = FeatureExtractor(
         model_name='osnet_x1_0',
@@ -580,7 +712,7 @@ def main():
         device=device
     )
 
-    print("✅ Modelo cargado")
+    print(f"✅ Modelo cargado desde: {MODEL_PATH}")
 
     # Procesar personas
     base_embeddings = []
@@ -629,12 +761,17 @@ def main():
     if base_embeddings:
         with open(BASE_EMBEDDINGS, 'wb') as f:
             pickle.dump(base_embeddings, f)
+        os.makedirs(BASES_DIR, exist_ok=True)
+        osnet_base_path = os.path.join(BASES_DIR, "base_osnet_x1_0.pkl")
+        with open(osnet_base_path, 'wb') as f:
+            pickle.dump(base_embeddings, f)
 
         print("\n" + "="*70)
         print("📊 RESUMEN GENERAL")
         print("="*70)
         print(f"✅ Personas procesadas: {len(base_embeddings)}")
         print(f"📁 Base guardada en: {BASE_EMBEDDINGS}")
+        print(f"📁 Base OSNet adicional: {osnet_base_path}")
 
         # Estadísticas generales
         avg_quality_all = np.mean([s["avg_quality"] for s in statistics])
@@ -681,6 +818,8 @@ def main():
         if not (low_quality or low_consistency or few_images):
             print(f"   ✨ ¡Excelente! Todas las personas tienen buena calidad")
 
+        generate_lightweight_bases(person_folders, device)
+
         # Evaluar modelo con matriz de confusión
         evaluar_modelo(base_embeddings, PERSONAS_BASE, extractor, threshold=0.70)
 
@@ -689,6 +828,7 @@ def main():
         print("="*70)
         print("\n💡 Siguiente paso:")
         print("   python deteccion_reid_dron_contador.py")
+        print(f"   Bases ligeras guardadas en: {BASES_DIR}")
 
     else:
         print("\n❌ No se pudo procesar ninguna persona")

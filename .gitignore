@@ -75,3 +75,5 @@ deep-person-reid/linter.sh
 deep-person-reid/.flake8
 deep-person-reid/.isort.cfg
 deep-person-reid/*
+*resumen_extractores.md
+*resumen_sesionesvuelo.md

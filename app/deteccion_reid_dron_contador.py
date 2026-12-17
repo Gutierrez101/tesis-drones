@@ -12,8 +12,13 @@ from datetime import datetime
 import json
 import csv
 import logging
-from config import DATA_DIR, BASE_EMBEDDINGS, VISUALIZATIONS_DIR
+from config import DATA_DIR, BASE_EMBEDDINGS, MODEL_PATH, VISUALIZATIONS_DIR
 from visualization_handler import VisualizationHandler, VisualizationConfig
+from pruebas_sesiones_vuelo import (
+    FlightSessionRecorder,
+    SESSIONS_DIR,
+    generate_session_reports,
+)
 
 # ============================================================================
 # CONFIGURACIÓN DE LOGGING
@@ -310,6 +315,7 @@ class PersonTrack:
     def __init__(self, bbox, frame_id):
         self.track_id = PersonTrack._next_id
         PersonTrack._next_id += 1
+        self.first_seen_frame = frame_id
         self.bbox = bbox
         self.bbox_history = deque([bbox], maxlen=SMOOTHING_WINDOW)
         self.identities = deque(maxlen=VOTE_WINDOW)
@@ -613,12 +619,14 @@ def main():
 
     # Cargar extractor
     print("\n🧠 Cargando OSNet...")
+    if not os.path.isfile(MODEL_PATH):
+        raise FileNotFoundError(f"No se encontraron los pesos de OSNet: {MODEL_PATH}")
     extractor = FeatureExtractor(
         model_name='osnet_x1_0',
-        model_path=os.path.join(DATA_DIR, 'osnet_x1_0_imagenet.pth'),
+        model_path=MODEL_PATH,
         device=device
     )
-    print("✅ Extractor cargado")
+    print(f"✅ Extractor cargado desde: {MODEL_PATH}")
 
     # Cargar base
     print(f"\n📚 Cargando base de datos...")
@@ -701,16 +709,26 @@ def main():
         logger.error("No se pudo conectar al stream después de múltiples intentos")
         return None
 
-    cap = connect_to_stream(rtmp_url)
+    active_source = rtmp_url
+    cap = connect_to_stream(active_source)
 
     if cap is None:
         print("⚠️ No se pudo conectar a RTMP después de varios intentos. Probando con webcam...")
-        cap = cv2.VideoCapture(0)
+        active_source = 0
+        cap = cv2.VideoCapture(active_source)
         if not cap.isOpened():
             print("❌ No se pudo conectar")
             return
 
     print("✅ Stream conectado")
+    source_fps = cap.get(cv2.CAP_PROP_FPS)
+    recorder = FlightSessionRecorder(
+        source=active_source,
+        source_fps=source_fps,
+        device=device,
+    )
+    if device.startswith("cuda") and torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats()
     print("\n" + "="*70)
     print("🚀 INICIANDO DETECCIÓN Y CONTEO")
     print("="*70)
@@ -719,6 +737,7 @@ def main():
     print("   - 's': Guardar estadísticas ahora")
     print("   - 'r': Reset contadores")
     print("   - 'v': Ver estadísticas de visualizaciones" if ENABLE_VISUALIZATIONS else "")
+    print("   - Los informes y plantillas de anotación se generan al finalizar")
     print()
 
     # Variables
@@ -732,9 +751,15 @@ def main():
     consecutive_read_failures = 0
     last_valid_frame_time = time.time()
     total_reconnections = 0
+    last_frame_shape = None
 
     while True:
+        read_started = time.perf_counter()
         ret, frame = cap.read()
+        recorder.record_read(
+            bool(ret and frame is not None),
+            time.perf_counter() - read_started,
+        )
 
         # Manejo de errores de lectura con reconexión
         if not ret or frame is None:
@@ -744,6 +769,7 @@ def main():
             if consecutive_read_failures >= MAX_CONSECUTIVE_FRAME_FAILURES:
                 logger.warning(f"{consecutive_read_failures} frames fallidos consecutivos. Iniciando reconexión...")
                 total_reconnections += 1
+                recorder.record_reconnection()
 
                 cap.release()
                 cap = connect_to_stream(rtmp_url)
@@ -773,9 +799,15 @@ def main():
         frame_count += 1
         fps_counter += 1
         counter.total_frames_processed += 1
+        frame_started = time.perf_counter()
+        last_frame_shape = frame.shape
 
         # Procesamiento
         original_frame = frame.copy()
+        try:
+            recorder.record_video_frame(original_frame)
+        except RuntimeError as e:
+            logger.error(f"Se desactivó la grabación de sesión: {e}")
 
         if SCALE_PERCENT != 100:
             width = int(frame.shape[1] * SCALE_PERCENT / 100)
@@ -789,9 +821,11 @@ def main():
         process_this_frame = (frame_count % FRAME_SKIP == 0)
 
         if process_this_frame:
+            yolo_started = time.perf_counter()
             try:
                 results = model(frame_small, verbose=False, imgsz=640)
                 detections = []
+                detection_confidences = []
                 detection_crops = []
 
                 for r in results:
@@ -808,14 +842,18 @@ def main():
                                 y2 = min(original_frame.shape[0], y2)
                                 if x2 > x1 and y2 > y1:
                                     detections.append((x1, y1, x2, y2))
+                                    detection_confidences.append(conf)
                                     crop = original_frame[y1:y2, x1:x2]
                                     if crop.size > 0:  # Verificar que el crop sea válido
                                         detection_crops.append(crop)
             except Exception as e:
                 logger.error(f"Error en detección YOLO: {e}")
                 detections = []
+                detection_confidences = []
                 detection_crops = []
+            recorder.add_timing("yolo", time.perf_counter() - yolo_started)
 
+            tracking_started = time.perf_counter()
             matched, unmatched_dets, unmatched_tracks = match_detections_to_tracks(
                 detections, tracks
             )
@@ -829,6 +867,7 @@ def main():
 
             for track_idx in unmatched_tracks:
                 tracks[track_idx].increment_age()
+            recorder.add_timing("tracking", time.perf_counter() - tracking_started)
 
             # Re-ID
             for i, track in enumerate(tracks):
@@ -848,6 +887,7 @@ def main():
                     if crop_idx is not None and crop_idx < len(detection_crops):
                         crop = detection_crops[crop_idx]
                         if crop is not None and crop.size > 0 and len(crop.shape) == 3:
+                            reid_started = time.perf_counter()
                             try:
                                 crop_resized = cv2.resize(crop, (128, 256))
                                 emb = extractor(crop_resized)[0]
@@ -861,6 +901,13 @@ def main():
                                     confidence,
                                     datetime.now()
                                 )
+                                recorder.record_event(
+                                    track,
+                                    crop,
+                                    identity,
+                                    confidence,
+                                    frame_count,
+                                )
 
                                 # Enviar a sistema de visualizaciones
                                 if viz_handler:
@@ -873,15 +920,29 @@ def main():
                                     )
 
                             except Exception as e:
-                                # Error en Re-ID, continuar sin crash
-                                pass
+                                logger.error(
+                                    f"Error en Re-ID para track {track.track_id}: {e}"
+                                )
+                            finally:
+                                recorder.add_timing(
+                                    "reid", time.perf_counter() - reid_started
+                                )
 
             tracks = [t for t in tracks if t.is_alive()]
+        else:
+            detections = []
+            detection_confidences = []
 
         # Actualizar contadores
         counter.update(tracks)
         if ENABLE_ZONES:
             counter.update_zones(tracks)
+        recorder.record_frame(
+            frame_count,
+            list(zip(detections, detection_confidences)),
+            tracks,
+            original_frame.shape,
+        )
 
         # Agregar a historial cada segundo
         if frame_count % 30 == 0:  # Asumiendo ~30 FPS
@@ -914,9 +975,8 @@ def main():
 
         # Controles
         key = cv2.waitKey(1) & 0xFF
+        recorder.record_pipeline_frame(time.perf_counter() - frame_started)
         if key == ord('q'):
-            print("\n💾 Guardando estadísticas finales...")
-            counter.save_stats(EXPORT_FORMAT)
             break
         elif key == ord('s'):
             print("\n💾 Guardando estadísticas...")
@@ -969,6 +1029,14 @@ def main():
 
     cap.release()
     cv2.destroyAllWindows()
+    print("\n💾 Guardando estadísticas finales...")
+    counter.save_stats(EXPORT_FORMAT)
+    session_json = recorder.finalize(
+        total_frames=frame_count,
+        input_shape=last_frame_shape,
+    )
+    print(f"📁 Datos de sesión y anotaciones: {session_json.parent}")
+    generate_session_reports(SESSIONS_DIR)
 
 if __name__ == "__main__":
     main()
